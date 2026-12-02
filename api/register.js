@@ -1,8 +1,7 @@
 // api/register.js
 // Webinar landing page backend.
 // 1. Registers the person on the Zoom webinar (unchanged from before).
-// 2. Then updates or creates their lead in LeadSquared (LSQ), so that
-//    "Program Interested In" is filled and counsellor assignment can start.
+// 2. Then finds or creates their lead in LeadSquared (LSQ) and updates it.
 //
 // Receives from the page: firstName, lastName, email, phone, programme, source
 // Returns to the page:    { ok: true, joinUrl }
@@ -14,7 +13,15 @@
 //   LSQ_ACCESS_KEY   -> LSQ API access key
 //   LSQ_SECRET_KEY   -> LSQ API secret key
 //   LSQ_API_HOST     -> e.g. api-in21.leadsquared.com
-//   WEBINAR_NAME     -> text written into LSQ "Source Content" for this webinar
+//   WEBINAR_NAME     -> written into LSQ "Webinar Event" for this webinar
+//
+// What happens in LSQ for every registration:
+//   Find the lead by phone, then by email. If neither, create a new lead
+//   with name, email and phone. Then:
+//     - DAW Program Interested In  -> the program chosen (always replaced)
+//     - Webinar Event              -> WEBINAR_NAME (always replaced)
+//     - UTM Source                 -> "Webinar Landing Page" (only if empty)
+//     - Activity "Registered for Webinar" added to the lead
 //
 // If the LSQ settings are missing, the LSQ step is skipped and Zoom
 // registration works exactly as before. An LSQ problem never stops
@@ -23,14 +30,18 @@
 // Must match the custom question title on the Zoom webinar exactly.
 const PROGRAM_QUESTION = "Any SOIL program you are interested in?";
 
-// What the form sends  ->  what LSQ's "Program Interested In" dropdown expects.
+// What the form sends  ->  what LSQ's "DAW Program Interested In" dropdown expects.
 const PROGRAM_TO_LSQ = {
   "1 year PGPM": "1 year PGPM",
-  "1 year PGPM-HR": "1 year PGPHR",
+  "1 year PGPM-HR": "1 year PGPM HR",
   "2 year PGDM": "2 year PGDM",
 };
 
-const LSQ_SECONDARY_SOURCE = "Webinar Landing Page";
+const LSQ_PROGRAM_FIELD = "mx_DAW_Program_Interested_In";
+const LSQ_WEBINAR_FIELD = "mx_Webinar_Event";
+const LSQ_UTM_FIELD = "mx_UTM_Source";
+const LSQ_UTM_VALUE = "Webinar Landing Page";
+const LSQ_ACTIVITY_CODE = 108; // "Registered for Webinar"
 
 /* ---------------------------------------------------------------- Zoom -- */
 
@@ -64,13 +75,13 @@ async function getZoomToken() {
 function lsqConfig() {
   const { LSQ_ACCESS_KEY, LSQ_SECRET_KEY, LSQ_API_HOST } = process.env;
   if (!LSQ_ACCESS_KEY || !LSQ_SECRET_KEY || !LSQ_API_HOST) return null;
-  const host = String(LSQ_API_HOST).replace(/^https?:\/\//, "").replace(/\/+$/, "");
-  return { host, accessKey: LSQ_ACCESS_KEY, secretKey: LSQ_SECRET_KEY };
+  const host = String(LSQ_API_HOST).trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  return { host, accessKey: LSQ_ACCESS_KEY.trim(), secretKey: LSQ_SECRET_KEY.trim() };
 }
 
-async function lsqCall(cfg, method, path, params, body) {
+async function lsqCall(cfg, service, method, path, params, body) {
   const qs = new URLSearchParams({ accessKey: cfg.accessKey, secretKey: cfg.secretKey, ...params });
-  const url = `https://${cfg.host}/v2/LeadManagement.svc/${path}?${qs.toString()}`;
+  const url = `https://${cfg.host}/v2/${service}/${path}?${qs.toString()}`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
@@ -90,17 +101,20 @@ async function lsqCall(cfg, method, path, params, body) {
   }
 }
 
+const LEADS = "LeadManagement.svc";
+const ACTIVITIES = "ProspectActivity.svc";
+
 // Returns the first matching lead, or null.
 async function findLeadByPhone(cfg, phone10) {
   for (const p of [`+91-${phone10}`, phone10]) {
-    const r = await lsqCall(cfg, "GET", "RetrieveLeadByPhoneNumber", { phone: p });
+    const r = await lsqCall(cfg, LEADS, "GET", "RetrieveLeadByPhoneNumber", { phone: p });
     if (r.ok && Array.isArray(r.json) && r.json.length) return r.json[0];
   }
   return null;
 }
 
 async function findLeadByEmail(cfg, email) {
-  const r = await lsqCall(cfg, "GET", "Leads.GetByEmailaddress", { emailaddress: email });
+  const r = await lsqCall(cfg, LEADS, "GET", "Leads.GetByEmailaddress", { emailaddress: email });
   if (r.ok && Array.isArray(r.json) && r.json.length) return r.json[0];
   return null;
 }
@@ -109,18 +123,44 @@ function toAttributes(obj) {
   return Object.entries(obj).map(([Attribute, Value]) => ({ Attribute, Value }));
 }
 
+function isSuccess(r) {
+  return r.ok && r.json && r.json.Status === "Success";
+}
+
 async function updateLead(cfg, leadId, fields) {
-  const r = await lsqCall(cfg, "POST", "Lead.Update", { leadId }, toAttributes(fields));
-  return r.ok && r.json && r.json.Status === "Success" ? { ok: true } : { ok: false, detail: r.text };
+  const r = await lsqCall(cfg, LEADS, "POST", "Lead.Update", { leadId }, toAttributes(fields));
+  return isSuccess(r) ? { ok: true } : { ok: false, detail: r.text };
 }
 
 async function createLead(cfg, fields) {
-  const r = await lsqCall(cfg, "POST", "Lead.Create", {}, toAttributes(fields));
-  return r.ok && r.json && r.json.Status === "Success" ? { ok: true } : { ok: false, detail: r.text };
+  const r = await lsqCall(cfg, LEADS, "POST", "Lead.Create", {}, toAttributes(fields));
+  const id = r.json && r.json.Message && r.json.Message.Id;
+  return isSuccess(r) ? { ok: true, id } : { ok: false, detail: r.text };
 }
 
-// Phone first, then email, then create. If LSQ refuses because of the
-// phone number, try again without the phone so the program still saves.
+// "yyyy-MM-dd HH:mm:ss" in UTC, the format LSQ uses for activity times.
+function lsqNowUtc() {
+  return new Date().toISOString().replace("T", " ").slice(0, 19);
+}
+
+async function addActivity(cfg, leadId, note) {
+  const r = await lsqCall(cfg, ACTIVITIES, "POST", "Create", {}, {
+    RelatedProspectId: leadId,
+    ActivityEvent: LSQ_ACTIVITY_CODE,
+    ActivityNote: note,
+    ActivityDateTime: lsqNowUtc(),
+  });
+  if (isSuccess(r)) console.log("LSQ activity added:", leadId);
+  else console.error("LSQ activity failed:", leadId, r.text);
+}
+
+// UTM Source is filled only when the lead's existing value is empty.
+// If LSQ did not return the field at all, it is left alone to be safe.
+function utmIsEmpty(lead) {
+  if (!lead || !Object.prototype.hasOwnProperty.call(lead, LSQ_UTM_FIELD)) return false;
+  return String(lead[LSQ_UTM_FIELD] == null ? "" : lead[LSQ_UTM_FIELD]).trim() === "";
+}
+
 async function pushToLsq({ firstName, lastName, email, phone10, programme }) {
   const cfg = lsqConfig();
   if (!cfg) {
@@ -128,51 +168,58 @@ async function pushToLsq({ firstName, lastName, email, phone10, programme }) {
     return;
   }
 
-  const tagFields = {
-    mx_Program_Interested_In: PROGRAM_TO_LSQ[programme],
-    mx_Secondary_Source: LSQ_SECONDARY_SOURCE,
-    SourceContent: process.env.WEBINAR_NAME || "",
-  };
-  const lsqPhone = `+91-${phone10}`;
+  const lsqProgram = PROGRAM_TO_LSQ[programme];
+  const webinarName = String(process.env.WEBINAR_NAME || "").trim();
 
-  // 1. Find by phone: update that lead. Name, email and phone are left as they are.
-  const byPhone = await findLeadByPhone(cfg, phone10);
-  if (byPhone && byPhone.ProspectID) {
-    const r = await updateLead(cfg, byPhone.ProspectID, tagFields);
-    if (r.ok) return console.log("LSQ updated (matched by phone):", byPhone.ProspectID);
-    return console.error("LSQ update failed (matched by phone):", byPhone.ProspectID, r.detail);
+  const fields = { [LSQ_PROGRAM_FIELD]: lsqProgram };
+  if (webinarName) fields[LSQ_WEBINAR_FIELD] = webinarName;
+
+  const note = webinarName
+    ? `${webinarName}. Program: ${lsqProgram}.`
+    : `Registered via Webinar Landing Page. Program: ${lsqProgram}.`;
+
+  // 1. Phone first, then email: update the lead found.
+  let lead = await findLeadByPhone(cfg, phone10);
+  let matchedBy = "phone";
+  if (!lead) {
+    lead = await findLeadByEmail(cfg, email);
+    matchedBy = "email";
   }
 
-  // 2. Find by email: update that lead, and add the phone only if it has none.
-  const byEmail = await findLeadByEmail(cfg, email);
-  if (byEmail && byEmail.ProspectID) {
-    const hasPhone = String(byEmail.Phone || "").replace(/\D/g, "").length >= 10;
-    const fields = hasPhone ? tagFields : { ...tagFields, Phone: lsqPhone };
-    let r = await updateLead(cfg, byEmail.ProspectID, fields);
-    if (!r.ok && !hasPhone) {
-      console.error("LSQ update with phone refused, retrying without phone:", r.detail);
-      r = await updateLead(cfg, byEmail.ProspectID, tagFields);
+  if (lead && lead.ProspectID) {
+    const update = { ...fields };
+    if (utmIsEmpty(lead)) update[LSQ_UTM_FIELD] = LSQ_UTM_VALUE;
+
+    const r = await updateLead(cfg, lead.ProspectID, update);
+    if (!r.ok) {
+      return console.error(`LSQ update failed (matched by ${matchedBy}):`, lead.ProspectID, r.detail);
     }
-    if (r.ok) return console.log("LSQ updated (matched by email):", byEmail.ProspectID);
-    return console.error("LSQ update failed (matched by email):", byEmail.ProspectID, r.detail);
+    console.log(`LSQ updated (matched by ${matchedBy}):`, lead.ProspectID);
+    return addActivity(cfg, lead.ProspectID, note);
   }
 
-  // 3. Not found: create a new lead.
+  // 2. Not found: create a new lead with everything.
   const newLead = {
     FirstName: firstName,
     LastName: lastName,
     EmailAddress: email,
-    Phone: lsqPhone,
-    ...tagFields,
+    Phone: `+91-${phone10}`,
+    ...fields,
+    [LSQ_UTM_FIELD]: LSQ_UTM_VALUE,
   };
   let r = await createLead(cfg, newLead);
   if (!r.ok) {
-    console.error("LSQ create with phone refused, retrying without phone:", r.detail);
+    // Safety net: if LSQ refuses because of the phone number, create without
+    // it so the program and webinar still save.
+    console.error("LSQ create refused, retrying without phone:", r.detail);
     const { Phone, ...withoutPhone } = newLead;
     r = await createLead(cfg, withoutPhone);
   }
-  if (r.ok) return console.log("LSQ lead created");
-  return console.error("LSQ create failed:", r.detail);
+  if (!r.ok) return console.error("LSQ create failed:", r.detail);
+
+  console.log("LSQ lead created:", r.id);
+  if (r.id) return addActivity(cfg, r.id, note);
+  console.error("LSQ lead created but no ID returned, so no activity added.");
 }
 
 /* ------------------------------------------------------------- Handler -- */
