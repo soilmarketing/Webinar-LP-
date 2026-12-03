@@ -3,8 +3,8 @@
 // 1. Registers the person on the Zoom webinar (unchanged from before).
 // 2. Then finds or creates their lead in LeadSquared (LSQ) and updates it.
 //
-// Receives from the page: firstName, lastName, email, phone, programme, source
-// Returns to the page:    { ok: true, joinUrl }
+// Receives from the page: webinar ("main" or "next"), firstName, lastName, email, phone, programme, source
+// Returns to the page:    { ok: true, joinUrl, zoom }
 //
 // Vercel Environment Variables:
 //   ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID, ZOOM_CLIENT_SECRET
@@ -15,11 +15,17 @@
 //   LSQ_API_HOST     -> e.g. api-in21.leadsquared.com
 //   WEBINAR_NAME     -> written into LSQ "Webinar Event" for this webinar
 //
+// Optional, for the "Upcoming webinar" form on the same page:
+//   NEXT_ZOOM_EVENT_ID -> the upcoming webinar's Zoom ID (numbers only)
+//   NEXT_WEBINAR_NAME  -> written into LSQ "Webinar Event" for that webinar
+//   If NEXT_ZOOM_EVENT_ID is empty, the upcoming form still updates LSQ but
+//   does not register on Zoom (you would add those people to Zoom yourself).
+//
 // What happens in LSQ for every registration:
 //   Find the lead by phone, then by email. If neither, create a new lead
 //   with name, email and phone. Then:
 //     - DAW Program Interested In  -> the program chosen (always replaced)
-//     - Webinar Event              -> WEBINAR_NAME (always replaced)
+//     - Webinar Event              -> WEBINAR_NAME or NEXT_WEBINAR_NAME (always replaced)
 //     - UTM Source                 -> "Webinar Landing Page" (only if empty)
 //     - Activity "Registered for Webinar" added to the lead
 //
@@ -161,7 +167,7 @@ function utmIsEmpty(lead) {
   return String(lead[LSQ_UTM_FIELD] == null ? "" : lead[LSQ_UTM_FIELD]).trim() === "";
 }
 
-async function pushToLsq({ firstName, lastName, email, phone10, programme }) {
+async function pushToLsq({ firstName, lastName, email, phone10, programme, webinarName: rawWebinarName }) {
   const cfg = lsqConfig();
   if (!cfg) {
     console.log("LSQ skipped: LSQ settings not added in Vercel yet.");
@@ -169,7 +175,7 @@ async function pushToLsq({ firstName, lastName, email, phone10, programme }) {
   }
 
   const lsqProgram = PROGRAM_TO_LSQ[programme];
-  const webinarName = String(process.env.WEBINAR_NAME || "").trim();
+  const webinarName = String(rawWebinarName || "").trim();
 
   const fields = { [LSQ_PROGRAM_FIELD]: lsqProgram };
   if (webinarName) fields[LSQ_WEBINAR_FIELD] = webinarName;
@@ -244,6 +250,12 @@ module.exports = async (req, res) => {
   const phone10   = toIndianMobile(b.phone);
   const programme = String(b.programme || "").trim();
   const source    = String(b.source    || "landing-page").trim().slice(0, 40);
+  const which     = String(b.webinar   || "main").trim() === "next" ? "next" : "main";
+
+  const eventId = String(
+    (which === "next" ? process.env.NEXT_ZOOM_EVENT_ID : process.env.ZOOM_EVENT_ID) || ""
+  ).replace(/\D/g, "");
+  const webinarName = which === "next" ? process.env.NEXT_WEBINAR_NAME : process.env.WEBINAR_NAME;
 
   // Same checks as the page, repeated on the server so the API can't be misused
   if (!firstName || !lastName || !programme) {
@@ -260,11 +272,21 @@ module.exports = async (req, res) => {
   }
 
   try {
+    // Upcoming form with no Zoom ID set yet: save to LSQ only.
+    if (which === "next" && !eventId) {
+      console.log("Upcoming webinar has no Zoom ID set; LSQ only:", { email, programme, source });
+      try {
+        await pushToLsq({ firstName, lastName, email, phone10, programme, webinarName });
+      } catch (err) {
+        console.error("LSQ error:", err && err.message ? err.message : err);
+      }
+      return res.status(200).json({ ok: true, zoom: false });
+    }
+
     const token = await getZoomToken();
 
     const type = (process.env.ZOOM_EVENT_TYPE || "webinar").toLowerCase() === "meeting"
       ? "meetings" : "webinars";
-    const eventId = String(process.env.ZOOM_EVENT_ID || "").replace(/\D/g, "");
 
     const zoomRes = await fetch(
       `https://api.zoom.us/v2/${type}/${eventId}/registrants`,
@@ -289,20 +311,20 @@ module.exports = async (req, res) => {
     const data = await zoomRes.json().catch(() => ({}));
 
     if (!zoomRes.ok) {
-      console.error("Zoom registration error:", zoomRes.status, data);
+      console.error(`Zoom registration error (${which}):`, zoomRes.status, data);
       return res.status(502).json({ error: "Registration failed" });
     }
 
-    console.log("Registered:", { email, programme, source });
+    console.log("Registered:", { webinar: which, email, programme, source });
 
     // LSQ step. Any error here is logged and never shown to the person.
     try {
-      await pushToLsq({ firstName, lastName, email, phone10, programme });
+      await pushToLsq({ firstName, lastName, email, phone10, programme, webinarName });
     } catch (err) {
       console.error("LSQ error:", err && err.message ? err.message : err);
     }
 
-    return res.status(200).json({ ok: true, joinUrl: data.join_url });
+    return res.status(200).json({ ok: true, joinUrl: data.join_url, zoom: true });
   } catch (err) {
     console.error(err);
     return res.status(500).json({ error: "Registration failed" });
